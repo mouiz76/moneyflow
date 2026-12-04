@@ -1,0 +1,19 @@
+{
+  "name": "moneyflow",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Persoonlijke geldtracker met Enable Banking-koppeling, gebouwd op Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 migrations apply moneyflow-db --local",
+    "db:remote": "wrangler d1 migrations apply moneyflow-db --remote",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.170.0"
+  }
+}
