@@ -616,7 +616,12 @@ function viewSettings() {
         <button class="btn">Regel toevoegen</button></form>
     </section>
     <section class="card"><h2>Back-up</h2>
-      <a class="btn" href="/api/export" download>Download al je gegevens (JSON)</a>
+      <div class="actions">
+        <a class="btn" href="/api/export" download>Download al je gegevens (JSON)</a>
+        <button class="btn" data-act="restore">Back-up terugzetten</button>
+        <input type="file" id="restore-file" accept="application/json,.json" hidden>
+      </div>
+      <p class="small muted" style="margin-bottom:0">Terugzetten vervangt al je transacties, budgetten, doelen, werkuren, vaste posten, categorieën en instellingen door die uit het bestand. Je bankkoppeling blijft zoals hij is.</p>
     </section>`;
 }
 
@@ -822,6 +827,31 @@ function afterRender() {
     s.focus(); s.setSelectionRange(pos, pos);
   });
   document.getElementById("tx-cat")?.addEventListener("change", e => { state.txCategory = e.target.value; render(); });
+  document.getElementById("restore-file")?.addEventListener("change", e => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) restoreFrom(file);
+  });
+}
+
+async function restoreFrom(file) {
+  let b;
+  try { b = JSON.parse(await file.text()); } catch { return toast("Dit is geen geldig back-upbestand."); }
+  if (!Array.isArray(b?.transactions) || !Array.isArray(b?.categories)) return toast("Dit bestand is geen MoneyFlow-back-up.");
+  const n = x => Array.isArray(x) ? x.length : 0;
+  const d = state.data;
+  if (!confirm(`Back-up terugzetten?
+
+Nu: ${d.transactions.length} transacties, ${d.fixedCosts.length} vaste posten, ${d.budgets.length} budgetten, ${d.goals.length} spaardoelen, ${d.shifts.length} diensten.
+Back-up: ${n(b.transactions)} transacties, ${n(b.fixedCosts)} vaste posten, ${n(b.budgets)} budgetten, ${n(b.goals)} spaardoelen, ${n(b.shifts)} diensten.
+
+Al je huidige gegevens worden vervangen. Dit kun je niet ongedaan maken, dus download eerst een back-up als je twijfelt. Je bankkoppeling blijft behouden.`)) return;
+  const keys = ["transactions", "categories", "rules", "budgets", "goals", "shifts", "settings", "fixedCosts"];
+  try {
+    const r = await api("/api/import", { method: "POST", body: Object.fromEntries(keys.filter(k => k in b).map(k => [k, b[k]])) });
+    toast(`Back-up teruggezet: ${r.transactions} transacties`);
+    await reload();
+  } catch (x) { toast(x.message); }
 }
 
 document.addEventListener("submit", async e => {
@@ -859,6 +889,7 @@ document.addEventListener("click", async e => {
   if (act === "edit-shift") return shiftSheet(d.shifts.find(s => s.id === id));
   if (act === "new-fixed") return fixedSheet(null, el.dataset.kind);
   if (act === "edit-fixed") return fixedSheet(d.fixedCosts.find(f => f.id === id));
+  if (act === "restore") return document.getElementById("restore-file")?.click();
   if (act === "connect") return connectSheet();
   if (act === "reconnect") return connectTo(el.dataset.name, el.dataset.country, el);
   if (act === "theme") {

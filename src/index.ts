@@ -58,6 +58,118 @@ async function allData(env: Env) {
   };
 }
 
+/* --------------------------- back-up terug --------------------------- */
+
+type Row = Record<string, unknown>;
+const isId = (v: unknown): v is string => typeof v === "string" && /^[\w-]{1,80}$/.test(v);
+const kindOf = (v: unknown) => {
+  if (v !== "income" && v !== "expense") throw new HttpError(400, "Ongeldige soort (inkomst/uitgave).");
+  return v;
+};
+const rows = (v: unknown, field: string, optional = false): Row[] => {
+  if (v === undefined && optional) return [];
+  if (!Array.isArray(v) || v.some(x => !x || typeof x !== "object" || Array.isArray(x))) {
+    throw new HttpError(400, `Onderdeel '${field}' ontbreekt of is ongeldig.`);
+  }
+  return v as Row[];
+};
+const id = (v: unknown) => { if (!isId(v)) throw new HttpError(400, "Ongeldige id."); return v; };
+const optText = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+
+// Voegt rijen in met één query per ~800 kB (via json_each), zodat we ruim onder de querylimiet blijven.
+function insertJson(env: Env, table: string, cols: string[], list: Row[]): D1PreparedStatement[] {
+  const sql = `INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) SELECT ${cols.map(c => `json_extract(value, '$.${c}')`).join(", ")} FROM json_each(?)`;
+  const out: D1PreparedStatement[] = [];
+  let chunk: Row[] = [], size = 0;
+  for (const r of list) {
+    const len = JSON.stringify(r).length + 1;
+    if (chunk.length && size + len > 800_000) { out.push(env.DB.prepare(sql).bind(JSON.stringify(chunk))); chunk = []; size = 0; }
+    chunk.push(r); size += len;
+  }
+  if (chunk.length) out.push(env.DB.prepare(sql).bind(JSON.stringify(chunk)));
+  return out;
+}
+
+// Vervangt al je gegevens door die uit een back-up (JSON van /api/export). Bankkoppelingen blijven ongemoeid.
+async function restoreBackup(env: Env, b: Body) {
+  let step = "";
+  try {
+    step = "categorieën";
+    const categories = new Map<string, string>();
+    for (const c of rows(b.categories, "categories")) categories.set(text(c.name, "Naam", 60), kindOf(c.kind));
+
+    step = "transacties";
+    const now = Date.now();
+    const transactions = rows(b.transactions, "transactions").map((t, i) => {
+      if (!isDate(t.date)) throw new HttpError(400, "Ongeldige datum.");
+      return {
+        id: id(t.id), date: t.date, type: kindOf(t.type), amount: cents(t.amount, "Bedrag"),
+        description: text(t.description, "Omschrijving", 1000), category: text(t.category, "Categorie", 60),
+        source: t.source === "bank" ? "bank" : "manual", account_uid: optText(t.account_uid, 200),
+        counterparty: optText(t.counterparty, 200), created_at: now - i, // export is nieuwste-eerst; volgorde blijft gelijk
+      };
+    });
+
+    step = "regels";
+    const rules = rows(b.rules, "rules", true).map(r => ({ id: id(r.id), pattern: text(r.pattern, "Zoekwoord", 60).toLowerCase(), category: text(r.category, "Categorie", 60) }));
+    step = "budgetten";
+    const budgets = rows(b.budgets, "budgets", true).map(r => ({ category: text(r.category, "Categorie", 60), monthly_limit: cents(r.monthly_limit, "Budget") }));
+    step = "spaardoelen";
+    const goals = rows(b.goals, "goals", true).map(g => {
+      if (g.deadline != null && !isDate(g.deadline)) throw new HttpError(400, "Ongeldige datum.");
+      return { id: id(g.id), name: text(g.name, "Naam", 80), target: cents(g.target, "Doelbedrag"), saved: cents(g.saved ?? 0, "Gespaard", true), deadline: g.deadline ?? null };
+    });
+    step = "werkuren";
+    const shifts = rows(b.shifts, "shifts", true).map(s => {
+      if (!isDate(s.date)) throw new HttpError(400, "Ongeldige datum.");
+      if (!isTime(s.start_time) || !isTime(s.end_time)) throw new HttpError(400, "Ongeldige tijd.");
+      const brk = typeof s.break_minutes === "number" && Number.isSafeInteger(s.break_minutes) && s.break_minutes >= 0 && s.break_minutes < 720 ? s.break_minutes : 0;
+      return { id: id(s.id), date: s.date, start_time: s.start_time, end_time: s.end_time, break_minutes: brk, hourly_rate: cents(s.hourly_rate, "Uurloon"), employer: text(s.employer, "Werkgever", 80, false) };
+    });
+    step = "vaste posten";
+    const fixed = rows(b.fixedCosts, "fixedCosts", true).map(f => {
+      if (f.frequency !== "monthly" && f.frequency !== "4weekly") throw new HttpError(400, "Ongeldige herhaling.");
+      if (!isDate(f.first_date)) throw new HttpError(400, "Ongeldige betaaldatum.");
+      if (f.end_date != null && !isDate(f.end_date)) throw new HttpError(400, "Ongeldige einddatum.");
+      return { id: id(f.id), kind: kindOf(f.kind ?? "expense"), name: text(f.name, "Naam", 80), amount: cents(f.amount, "Bedrag"), frequency: f.frequency,
+        first_date: f.first_date, end_date: f.end_date ?? null, pattern: text(f.pattern, "Zoekwoord", 60, false).toLowerCase() };
+    });
+
+    step = "instellingen";
+    const s = (b.settings && typeof b.settings === "object" && !Array.isArray(b.settings) ? b.settings : {}) as Row;
+    const settings: Row[] = [];
+    if (s.opening_balance != null) {
+      const v = Number(s.opening_balance);
+      if (!Number.isSafeInteger(v)) throw new HttpError(400, "Ongeldig beginsaldo.");
+      settings.push({ key: "opening_balance", value: String(v) });
+    }
+    if (typeof s.name === "string") settings.push({ key: "name", value: text(s.name, "Naam", 40, false) });
+
+    // Categorieën die wel gebruikt worden maar in de back-up ontbreken, maken we alsnog aan.
+    for (const t of transactions) if (!categories.has(t.category)) categories.set(t.category, t.type);
+    for (const r of [...rules, ...budgets]) if (!categories.has(r.category)) categories.set(r.category, "expense");
+
+    step = "opslaan";
+    const tables = ["transactions", "categories", "category_rules", "budgets", "goals", "shifts", "settings", "fixed_costs"];
+    // D1 voert een batch uit als één transactie: alles lukt, of er verandert niets.
+    await env.DB.batch([
+      ...tables.map(t => env.DB.prepare(`DELETE FROM ${t}`)),
+      ...insertJson(env, "categories", ["name", "kind"], [...categories].map(([name, kind]) => ({ name, kind }))),
+      ...insertJson(env, "transactions", ["id", "date", "type", "amount", "description", "category", "source", "account_uid", "counterparty", "created_at"], transactions),
+      ...insertJson(env, "category_rules", ["id", "pattern", "category"], rules),
+      ...insertJson(env, "budgets", ["category", "monthly_limit"], budgets),
+      ...insertJson(env, "goals", ["id", "name", "target", "saved", "deadline"], goals),
+      ...insertJson(env, "shifts", ["id", "date", "start_time", "end_time", "break_minutes", "hourly_rate", "employer"], shifts),
+      ...insertJson(env, "fixed_costs", ["id", "kind", "name", "amount", "frequency", "first_date", "end_date", "pattern"], fixed),
+      ...insertJson(env, "settings", ["key", "value"], settings),
+    ]);
+    return { ok: true, transactions: transactions.length, categories: categories.size, budgets: budgets.length, goals: goals.length, shifts: shifts.length, fixedCosts: fixed.length };
+  } catch (e) {
+    if (e instanceof HttpError) throw new HttpError(400, `Back-up niet teruggezet (${step}): ${e.message}`);
+    throw e;
+  }
+}
+
 /* ----------------------------- routes ------------------------------ */
 
 async function api(request: Request, env: Env, path: string): Promise<Response> {
@@ -293,6 +405,10 @@ async function api(request: Request, env: Env, path: string): Promise<Response> 
   if (path === "/api/export" && method === "GET") {
     const data = await allData(env);
     return json(data, 200, { "Content-Disposition": `attachment; filename="moneyflow-backup-${new Date().toISOString().slice(0, 10)}.json"` });
+  }
+
+  if (path === "/api/import" && method === "POST") {
+    return json(await restoreBackup(env, await body(request)));
   }
 
   /* -------- bank (Enable Banking) -------- */
