@@ -1,0 +1,36 @@
+{
+  // Naam van je Worker. Je site komt op https://moneyflow.<jouw-subdomein>.workers.dev
+  "name": "moneyflow",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+
+  // De frontend (map public/) wordt als statische bestanden geserveerd.
+  // Alles onder /api/ gaat eerst naar de Worker.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  // D1-database. Vervang database_id na `npx wrangler d1 create moneyflow-db`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "moneyflow-db",
+      "database_id": "469045a1-e130-4442-bacf-03ce85531041",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Haalt elke ochtend om 06:15 (NL-tijd, 05:15 UTC) automatisch nieuwe banktransacties op.
+  "triggers": { "crons": ["15 5 * * *"] },
+
+  "vars": {
+    // Het openbare adres van je site, zonder / aan het eind.
+    // Lokaal: http://localhost:8787 — online: https://moneyflow.<subdomein>.workers.dev
+    "APP_URL": "https://moneyflow.mijnmoneytrack.workers.dev"
+  },
+
+  "observability": { "enabled": true }
+}
