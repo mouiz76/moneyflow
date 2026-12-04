@@ -1,0 +1,7 @@
+# Kopieer dit bestand naar .dev.vars voor lokaal testen. Zet .dev.vars NOOIT op GitHub.
+APP_PASSWORD="kies-een-sterk-wachtwoord"
+SESSION_SECRET="plak-hier-minstens-32-willekeurige-tekens"
+EB_APPLICATION_ID="jouw-application-id-uit-enable-banking"
+EB_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----
+...inhoud van je .pem-bestand...
+-----END PRIVATE KEY-----"
